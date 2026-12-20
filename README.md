@@ -73,12 +73,12 @@ docker build -t geowifi:latest .
 ## 🔎 Usage
 
 ```
-usage: geowifi.py [-h] [-s {bssid,ssid}] [-o {map,json}] identifier
+usage: geowifi.py [-h] [-s {bssid,ssid}] [-o {map,json}] identifier [identifier ...]
 
 Search for information about a network with a specific BSSID or SSID.
 
 positional arguments:
-  identifier            The BSSID or SSID of the network to search for.
+  identifier            One or more BSSIDs or SSIDs of the networks to search for.
 
 options:
   -h, --help            show this help message and exit
@@ -93,6 +93,14 @@ options:
 ```
 python3 geowifi.py -s bssid <input>
 ```
+
+- Search several BSSIDs at once:
+
+```
+python3 geowifi.py -s bssid <input_1> <input_2> <input_3>
+```
+
+When several BSSIDs are given, the Apple lookup is sent as a single batched request (split only if the list is very large) instead of one request per network.
 
 - Search by SSID:
 
