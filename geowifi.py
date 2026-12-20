@@ -3,6 +3,7 @@ import concurrent.futures
 import json
 import os
 import re
+import struct
 
 import folium
 import requests
@@ -22,6 +23,13 @@ from helpers.BSSIDApple_pb2 import BSSIDResp
 console = Console()
 requests.packages.urllib3.disable_warnings(requests.packages.urllib3.exceptions.InsecureRequestWarning)
 REQUEST_TIMEOUT = 20
+APPLE_WLOC_ENDPOINT = 'https://gs-loc.apple.com/clls/wloc'
+# Fixed wloc preamble; it is followed by a 4-byte big-endian payload length.
+APPLE_WLOC_HEADER = b'\x00\x01\x00\x05en_US\x00\x13com.apple.locationd\x00\x0a8.1.12B411\x00\x00\x00\x01'
+APPLE_INVALID_LOCATION = 18000000000
+# Apple accepts several BSSIDs per request. Each entry is 25 bytes and older
+# clients wrote the payload length as a single byte, so stay below 255 bytes.
+APPLE_MAX_BSSIDS_PER_REQUEST = 10
 
 
 def banner():
@@ -432,14 +440,89 @@ def mylnikov_bssid(bssid_param):
         }
 
 
-def apple_bssid(bssid_param):
-    """Searches for a network with a specific BSSID in the Apple database.
+def _apple_request_payload(bssid_params):
+    """Builds the binary body of an Apple wloc request for several BSSIDs.
 
     Parameters:
-        bssid_param (str): The BSSID of the network to search for.
+        bssid_params (list): The BSSIDs to include in the request.
 
     Returns:
-        dict: A dictionary containing information about the network, or an error message if an error occurred.
+        bytes: The request body.
+    """
+    # Each BSSID is a WifiDevice protobuf entry with the BSSID string and two
+    # zero/one flags. The entries are concatenated after the payload length.
+    entries = b''.join(
+        b'\x12\x13\n\x11' + bssid.encode('ascii') + b'\x18\x00\x20\x01'
+        for bssid in bssid_params
+    )
+    return APPLE_WLOC_HEADER + struct.pack('>I', len(entries)) + entries
+
+
+def _parse_apple_response(content, bssid_params):
+    """Maps an Apple wloc response back to the requested BSSIDs.
+
+    Parameters:
+        content (bytes): The raw response body.
+        bssid_params (list): The BSSIDs that were requested.
+
+    Returns:
+        list: One dictionary per requested BSSID, containing either the
+        location or an error message.
+    """
+    # Parse the binary content of the response into a BSSIDResp protobuf object.
+    bssid_response = BSSIDResp()
+    try:
+        bssid_response.ParseFromString(content[10:])
+    except DecodeError as e:
+        return [{
+            'module': 'apple',
+            'bssid': bssid,
+            'error': f'Failed to decode response: {e}'
+        } for bssid in bssid_params]
+
+    # Index the response by BSSID: Apple also returns neighbouring networks,
+    # and a wifi entry without a location decodes as (0, 0).
+    locations = {}
+    for wifi in bssid_response.wifi:
+        latitude = wifi.location.lat
+        longitude = wifi.location.lon
+        if abs(latitude) == APPLE_INVALID_LOCATION or abs(longitude) == APPLE_INVALID_LOCATION:
+            continue
+        if latitude == 0 and longitude == 0:
+            continue
+        locations.setdefault(wifi.bssid.lower(), (latitude / 1e8, longitude / 1e8))
+
+    results = []
+    for bssid in bssid_params:
+        if bssid.lower() in locations:
+            latitude, longitude = locations[bssid.lower()]
+            results.append({
+                'module': 'apple',
+                'bssid': bssid,
+                'latitude': latitude,
+                'longitude': longitude
+            })
+        else:
+            results.append({
+                'module': 'apple',
+                'bssid': bssid,
+                'error': 'Latitude or longitude value not found in response'
+            })
+    return results
+
+
+def apple_bssids(bssid_params):
+    """Searches for several networks in the Apple database.
+
+    The BSSIDs are sent together in batched wloc requests instead of one
+    request per network.
+
+    Parameters:
+        bssid_params (list): The BSSIDs of the networks to search for.
+
+    Returns:
+        list: One dictionary per BSSID, in the same order, containing
+        information about the network or an error message.
     """
     # Read the configuration from the config.yaml file
     parsed_config = read_config()
@@ -454,69 +537,45 @@ def apple_bssid(bssid_param):
         'User-Agent': 'locationd/1753.17 CFNetwork/711.1.12 Darwin/14.0.0'
     }
 
-    # Set up the POST data
-    data_bssid = f'\x12\x13\n\x11{bssid_param}\x18\x00\x20\01'
-    data = '\x00\x01\x00\x05en_US\x00\x13com.apple.locationd\x00\x0a' + '8.1.12B411\x00\x00\x00\x01\x00\x00\x00' + chr(
-        len(data_bssid)) + data_bssid
-    # Set the endpoint for the request
-    endpoint = 'https://gs-loc.apple.com/clls/wloc'
-    # Make the HTTP POST request using the requests library
-    try:
-        response = requests.post(
-            endpoint,
-            headers=headers,
-            data=data,
-            verify=not parsed_config.get('no-ssl-verify', False),
-            timeout=REQUEST_TIMEOUT
-        )
-    except requests.exceptions.RequestException as e:
+    results = []
+    for start in range(0, len(bssid_params), APPLE_MAX_BSSIDS_PER_REQUEST):
+        batch = bssid_params[start:start + APPLE_MAX_BSSIDS_PER_REQUEST]
+        try:
+            response = requests.post(
+                APPLE_WLOC_ENDPOINT,
+                headers=headers,
+                data=_apple_request_payload(batch),
+                verify=not parsed_config.get('no-ssl-verify', False),
+                timeout=REQUEST_TIMEOUT
+            )
+        except requests.exceptions.RequestException as e:
+            results.extend({
+                'module': 'apple',
+                'bssid': bssid,
+                'error': str(e)
+            } for bssid in batch)
+            continue
+        results.extend(_parse_apple_response(response.content, batch))
+    return results
+
+
+def apple_bssid(bssid_param):
+    """Searches for a network with a specific BSSID in the Apple database.
+
+    Parameters:
+        bssid_param (str): The BSSID of the network to search for.
+
+    Returns:
+        dict: A dictionary containing information about the network, or an error message if an error occurred.
+    """
+    result = apple_bssids([bssid_param])[0]
+    if 'error' in result:
+        # Keep the single-BSSID error output free of the BSSID.
         return {
             'module': 'apple',
-            'error': str(e)
+            'error': result['error']
         }
-
-    # Parse the binary content of the response into a BSSIDResp protobuf object.
-    bssid_response = BSSIDResp()
-    try:
-        bssid_response.ParseFromString(response.content[10:])
-    except DecodeError as e:
-        return f'Failed to decode response: {e}'
-    lat_match = re.search(r'lat: (\S*)', str(bssid_response))
-    lon_match = re.search(r'lon: (\S*)', str(bssid_response))
-    try:
-        # Extract the latitude and longitude values from the response
-        lat = lat_match.group(1)
-        lon = lon_match.group(1)
-
-        if '18000000000' not in lat:
-            # format the latitude and longitude values
-            lat = float(lat[:-8] + '.' + lat[-8:])
-            lon = float(lon[:-8] + '.' + lon[-8:])
-            # create the output dictionary
-            data = {
-                'module': 'apple',
-                'bssid': bssid_param,
-                'latitude': lat,
-                'longitude': lon
-            }
-            return data
-        else:
-            return {
-                'module': 'apple',
-                'error': 'Latitude or longitude value not found in response'
-            }
-    except Exception as e:
-        if not lat_match or not lon_match:
-            # Return the error message in a dictionary
-            return {
-                'module': 'apple',
-                'error': 'Latitude or longitude value not found in response'
-            }
-        # Return the exception message in a dictionary
-        return {
-            'module': 'apple',
-            'error': str(e)
-        }
+    return result
 
 
 def google_bssid(bssid_param):
@@ -728,6 +787,7 @@ def vendor_check(bssid):
         # Extract the vendor information from the response
         data = {
             'module': 'vendor_check',
+            'bssid': bssid,
             'vendor': response.text
         }
         # Return the vendor information
@@ -736,6 +796,7 @@ def vendor_check(bssid):
         # Return an error message if an exception occurs
         return {
             'module': 'vendor_check',
+            'bssid': bssid,
             'vendor': 'Unknown',
             'error': str(e)
         }
@@ -745,7 +806,7 @@ def search_networks(bssid=None, ssid=None):
     """Searches for networks using the specified search criteria.
 
     Parameters:
-        bssid (str, optional): The BSSID of the network to search for.
+        bssid (str or list, optional): The BSSID(s) of the network(s) to search for.
         ssid (str, optional): The SSID of the network to search for.
 
     Returns:
@@ -755,49 +816,54 @@ def search_networks(bssid=None, ssid=None):
     # Initialize an empty list to store the results
     results = []
 
-    # Create a list of functions to be called concurrently
-    functions = []
-    if bssid:
-        functions.extend(
-            [wigle_bssid, apple_bssid, mylnikov_bssid, google_bssid, combain_bssid, wifidb_bssid, vendor_check])
-    if ssid:
-        functions.extend([wigle_ssid, openwifimap_ssid, wifidb_ssid, freifunk_karte_ssid])
+    # Normalize the BSSIDs so single and batched searches share one path
+    bssids = [bssid] if isinstance(bssid, str) else list(dict.fromkeys(bssid or []))
+    bssid_keys = {bssid_value.lower() for bssid_value in bssids}
+
+    bssid_functions = [wigle_bssid, mylnikov_bssid, google_bssid, combain_bssid, wifidb_bssid, vendor_check]
+    ssid_functions = [wigle_ssid, openwifimap_ssid, wifidb_ssid, freifunk_karte_ssid]
 
     # Use a ThreadPoolExecutor to call the functions concurrently
     with concurrent.futures.ThreadPoolExecutor() as executor:
-        # Create a list of futures for each function
-        futures = [executor.submit(f, bssid or ssid) for f in functions]
+        # Map each future to its module name, used when reporting errors
+        futures = {}
+        if bssids:
+            # Apple accepts several BSSIDs per request, so query it once for the batch
+            if len(bssids) == 1:
+                futures[executor.submit(apple_bssid, bssids[0])] = 'apple'
+            else:
+                futures[executor.submit(apple_bssids, bssids)] = 'apple'
+            for function in bssid_functions:
+                for bssid_value in bssids:
+                    futures[executor.submit(function, bssid_value)] = function.__name__.split('_')[0]
+        if ssid:
+            for function in ssid_functions:
+                futures[executor.submit(function, ssid)] = function.__name__.split('_')[0]
 
         # Iterate over the completed futures
         for future in concurrent.futures.as_completed(futures):
             try:
                 # Get the result from the future
                 result = future.result()
-
-                # Add the result to the list of results
-                if bssid:
-                    if isinstance(result, list):
-                        for res in result:
-                            if str(res['bssid']).lower() == str(bssid).lower():
-                                if res['latitude'] != 0.0:
-                                    results.append(res)
-                    else:
-                        results.append(result)
-                if ssid:
-                    if isinstance(result, list):
-                        for res in result:
-                            if str(res['ssid']).lower() == str(ssid).lower():
-                                if res['latitude'] != 0.0:
-                                    results.append(res)
-                    else:
-                        results.append(result)
             except Exception as e:
                 # Add an error message to the list of results if an exception occurred
-                module_name = functions[futures.index(future)].__name__.split('_')[0]
                 results.append({
-                    'module': module_name,
+                    'module': futures[future],
                     'error': str(e)
                 })
+                continue
+
+            # Add the result to the list of results
+            if isinstance(result, list):
+                for res in result:
+                    if bssid_keys and str(res.get('bssid', '')).lower() not in bssid_keys:
+                        continue
+                    if ssid and str(res.get('ssid', '')).lower() != str(ssid).lower():
+                        continue
+                    if res.get('latitude') != 0.0:
+                        results.append(res)
+            else:
+                results.append(result)
 
     # Format the json data
     for locations in results:
@@ -836,7 +902,8 @@ def create_map(search_results_data):
                 popup_text += f'<p><b>SSID</b>: {result["ssid"]}</p>'
             # Look for a vendor_check result with the same BSSID
             for vendor_result in search_results_data:
-                if vendor_result['module'] == 'vendor_check':
+                if vendor_result['module'] == 'vendor_check' and \
+                        str(vendor_result.get('bssid', '')).lower() == str(result.get('bssid', '')).lower():
                     # Use the vendor information from the vendor_check result
                     popup_text += f'<p><b>Vendor</b>: {vendor_result["vendor"]}</p>'
                     break
@@ -935,7 +1002,7 @@ def print_results_table(results, main_color='bright_yellow', secondary_color='br
 
 # Set up the argument parser
 parser = argparse.ArgumentParser(description='Search for information about a network with a specific BSSID or SSID.')
-parser.add_argument('identifier', help='The BSSID or SSID of the network to search for.')
+parser.add_argument('identifier', nargs='+', help='One or more BSSIDs or SSIDs of the networks to search for.')
 parser.add_argument('-s', '--search-by', choices=['bssid', 'ssid'], default='bssid',
                     help='Specifies whether to search by BSSID or SSID (default: bssid)')
 parser.add_argument('-o', '--output-format', choices=['map', 'json'], default='map',
@@ -947,42 +1014,51 @@ banner()
 # Parse the arguments
 args = parser.parse_args()
 
-# Get the search identifier and search type from the arguments
-identifier = args.identifier
+# Get the search identifiers and search type from the arguments
+identifiers = args.identifier
 search_by = args.search_by
 output_format = args.output_format
 
-# Check if the search identifier is a valid BSSID
+# Check if every search identifier is a valid BSSID
 if search_by == 'bssid':
-    if not is_valid_bssid(identifier):
-        console.print(' [:red_circle:] Error: Invalid BSSID')
-        exit(1)
+    for identifier in identifiers:
+        if not is_valid_bssid(identifier):
+            console.print(' [:red_circle:] Error: Invalid BSSID')
+            exit(1)
 
-# Search for information about the network
+# Search for information about the networks
 if search_by == 'bssid':
-    search_results = search_networks(identifier)
+    search_results = search_networks(identifiers)
 elif search_by == 'ssid':
-    search_results = search_networks(ssid=identifier)
+    search_results = []
+    for identifier in identifiers:
+        search_results.extend(search_networks(ssid=identifier))
 
 print_results_table(search_results)
 
 # Save the search results in the specified output format
 results_dir = os.path.join(os.getcwd(), 'results')
 os.makedirs(results_dir, exist_ok=True)
+
+# Name the output after the first identifier, noting how many more were searched
+output_name = str(identifiers[0]).replace(':', '_')
+if len(identifiers) > 1:
+    output_name += f'-and-{len(identifiers) - 1}-more'
+
 if output_format == 'map':
     # Create a map with markers for the search results
     map = create_map(search_results)
     # Save the map to an HTML file
-    map.save(os.path.join(results_dir, str(args.identifier).replace(':', '_') + '.html'))
+    map.save(os.path.join(results_dir, output_name + '.html'))
     filepath = results_dir
     console.print(' [:green_circle:] [bright_yellow]Map saved at[/bright_yellow]: [bright_blue]' + str(
-        filepath) + '/' + str(args.identifier).replace(':', '_') + '.html[/bright_blue]')
+        filepath) + '/' + output_name + '.html[/bright_blue]')
     print()
 elif output_format == 'json':
     # Save the search results to a JSON file
-    with open(os.path.join(results_dir, str(args.identifier).replace(':', '_') + '.json'), 'w') as outfile:
+    with open(os.path.join(results_dir, output_name + '.json'), 'w') as outfile:
         json.dump(search_results, outfile)
     filepath = results_dir
     console.print(' [:green_circle:] [bright_yellow]Json file saved at[/bright_yellow]: [bright_blue]' + str(
-        filepath) + '/' + str(args.identifier).replace(':', '_') + '.json[/bright_blue]')
+        filepath) + '/' + output_name + '.json[/bright_blue]')
     print()
